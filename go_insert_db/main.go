@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 
@@ -20,9 +21,22 @@ type User struct {
 	Role string `json:"role"`
 }
 
-func openDatabase() (*sql.DB, error) {
+// 引数を検証し、入力ファイルパスを返す。
+func parseArgs() (string, error) {
+	// 引数が1つだけ渡されているか確認する。
+	if len(os.Args) != 2 {
+		return "", fmt.Errorf("Usage: go run main.go <input-file-path>")
+	}
+	// 入力ファイルパスを返す。
+	return os.Args[1], nil
+}
+
+// 設定された DSN を使って PostgreSQL に接続する。
+func openDB() (*sql.DB, error) {
+	// PostgreSQL ドライバと接続情報を設定する。
 	driver := "postgres"
 	connStr := "host=127.0.0.1 port=5432 user=user password=password dbname=mydb sslmode=disable"
+	// DB 接続を開始する。
 	db, err := sql.Open(driver, connStr)
 	if err != nil {
 		return nil, err
@@ -30,61 +44,76 @@ func openDatabase() (*sql.DB, error) {
 	return db, nil
 }
 
-func main() {
-	args := os.Args
-	if len(args) != 2 {
-		log.Fatalln("Please provide exactly one argument")
-	}
-
-	inputFilePath := args[1]
+// processLogFile は入力ファイルを1行ずつ読み込み、JSONログを解析し、
+// トランザクション内にユーザレコードを挿入します。
+func processLogFile(inputFilePath string, tx *sql.Tx) error {
+	// 入力ファイルを開く。
 	inputFile, err := os.Open(inputFilePath)
 	if err != nil {
-		log.Fatalln(err)
+		return err
 	}
 	defer inputFile.Close()
 
+	const insertUserQuery = `INSERT INTO users(age, name, role) VALUES ($1, $2, $3);`
+	// 1行ずつスキャンして JSON をパースする。
 	scanner := bufio.NewScanner(inputFile)
-
-	db, err := openDatabase()
-	if err != nil {
-		log.Fatalln(err)
+	for scanner.Scan() {
+		var entry LogEntry
+		if err := json.Unmarshal(scanner.Bytes(), &entry); err != nil {
+			return err
+		}
+		// 解析したユーザ情報をトランザクション内で挿入する。
+		if _, err := tx.Exec(insertUserQuery, entry.User.Age, entry.User.Name, entry.User.Role); err != nil {
+			return err
+		}
 	}
-	defer db.Close()
+	// スキャナのエラーを返す。
+	return scanner.Err()
+}
 
+// トランザクション内で fn を実行し、
+// fn が nil を返せばコミット、それ以外ならロールバックします。
+func withTransaction(db *sql.DB, fn func(*sql.Tx) error) error {
+	// トランザクションを開始する。
 	tx, err := db.Begin()
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-
+	// panic 発生時はロールバックして再度 panic する。
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			if rollbackErr := tx.Rollback(); rollbackErr != nil {
-				log.Fatalln(rollbackErr)
-			}
+			_ = tx.Rollback()
+			panic(recovered)
 		}
 	}()
 
-	const insertUserQuery = `INSERT INTO users(age, name, role) VALUES ($1, $2, $3);`
-
-	for scanner.Scan() {
-		var entry LogEntry
-		if unmarshalErr := json.Unmarshal(scanner.Bytes(), &entry); unmarshalErr != nil {
-			log.Fatalln(unmarshalErr)
+	// 関数を実行し、エラーがあればロールバックする。
+	if err := fn(tx); err != nil {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil {
+			return rollbackErr
 		}
+		return err
+	}
+	// 正常終了ならコミットする。
+	return tx.Commit()
+}
 
-		if _, execErr := tx.Exec(insertUserQuery, entry.User.Age, entry.User.Name, entry.User.Role); execErr != nil {
-			if rollbackErr := tx.Rollback(); rollbackErr != nil {
-				log.Fatalf("transaction rollback error: %v", rollbackErr)
-			}
-			log.Fatalf("transaction error: %v", execErr)
-		}
+func main() {
+	inputFilePath, parseErr := parseArgs()
+	if parseErr != nil {
+		log.Fatalf("invalid arguments: %v", parseErr)
 	}
 
-	if scanErr := scanner.Err(); scanErr != nil {
-		log.Fatalf("scanner error: %v", scanErr)
+	db, openDBErr := openDB()
+	if openDBErr != nil {
+		log.Fatalf("failed to open database: %v", openDBErr)
 	}
+	defer db.Close()
 
-	if commitErr := tx.Commit(); commitErr != nil {
-		log.Fatalf("transaction commit error: %v", commitErr)
+	// トランザクションを実行してログファイルを処理する。
+	if err := withTransaction(db, func(tx *sql.Tx) error {
+		return processLogFile(inputFilePath, tx)
+	}); err != nil {
+		log.Fatalf("transaction failed: %v", err)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"go_insert_db/config"
 	"log"
 	"os"
 
@@ -34,10 +35,11 @@ func parseArgs() (string, error) {
 // 設定された DSN を使って PostgreSQL に接続する。
 func openDB() (*sql.DB, error) {
 	// PostgreSQL ドライバと接続情報を設定する。
+	cfg := config.Load()
 	driver := "postgres"
-	connStr := "host=127.0.0.1 port=5432 user=user password=password dbname=mydb sslmode=disable"
+	dsn := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable", cfg.DBHost, cfg.DBPort, cfg.DBUser, cfg.DBPassword, cfg.DBName)
 	// DB 接続を開始する。
-	db, err := sql.Open(driver, connStr)
+	db, err := sql.Open(driver, dsn)
 	if err != nil {
 		return nil, err
 	}

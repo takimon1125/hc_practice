@@ -1,4 +1,4 @@
-module main
+module go_insert_db
 
 go 1.26.2
 
